@@ -30,6 +30,7 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
 
     private socket: net.Socket | undefined;
     private connected: boolean = false;
+    private socketClosed: boolean = false;
     private disposed: boolean = false;
     private terminatedEmitted: boolean = false;
     private lastSocketError: Error | undefined;
@@ -59,6 +60,21 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
         }
 
         const envelope = message as unknown as IDapEnvelope;
+        if (this.socketClosed || (this.socket && this.socket.destroyed)) {
+            if (envelope && envelope.type === "request" && typeof envelope.seq === "number" && typeof envelope.command === "string") {
+                const errorResponse = {
+                    seq: this.syntheticSeq++,
+                    type: "response",
+                    request_seq: envelope.seq,
+                    success: false,
+                    command: envelope.command,
+                    message: this.getSocketClosedReason(),
+                };
+                this.sendMessageEmitter.fire(errorResponse as unknown as DebugProtocolMessage);
+            }
+            return;
+        }
+
         if (envelope && envelope.type === "request" && typeof envelope.seq === "number" && typeof envelope.command === "string") {
             this.inFlightRequests.set(envelope.seq, envelope.command);
         }
@@ -121,6 +137,8 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
 
         socket.on("close", () => {
             this.connected = false;
+            this.socketClosed = true;
+            this.pendingOutbound = [];
             if (!this.disposed) {
                 this.failPendingRequestsAndTerminate();
             }
@@ -172,6 +190,14 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
                 break;
             }
 
+            if (headerEnd + TWO_CRLF_BYTES > MAX_HEADER_BYTES) {
+                this.lastSocketError = new Error("Debug adapter response header exceeded maximum length.");
+                if (this.socket) {
+                    this.socket.destroy();
+                }
+                break;
+            }
+
             const header = this.rawData.subarray(0, headerEnd).toString("ascii");
             this.rawData = this.rawData.subarray(headerEnd + TWO_CRLF_BYTES);
 
@@ -197,10 +223,14 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
         }
     }
 
-    private failPendingRequestsAndTerminate(): void {
-        const reason = this.lastSocketError
+    private getSocketClosedReason(): string {
+        return this.lastSocketError
             ? `Debug adapter socket closed: ${this.lastSocketError.message}`
             : "Debug adapter socket closed unexpectedly.";
+    }
+
+    private failPendingRequestsAndTerminate(): void {
+        const reason = this.getSocketClosedReason();
 
         const pendingEntries = Array.from(this.inFlightRequests.entries());
         this.inFlightRequests.clear();

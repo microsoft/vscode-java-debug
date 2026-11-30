@@ -128,6 +128,74 @@ suite("AuthenticatedSocketDebugAdapter", () => {
             assert.ok(failedInit, "Expected pending initialize request to receive a synthetic error response.");
             assert.strictEqual(failedInit.success, false);
             assert.strictEqual(failedInit.command, "initialize");
+
+            // Subsequent teardown requests (e.g. disconnect) after socket closure must fail immediately rather than hang.
+            const lateResponsePromise = new Promise<any>((resolve) => {
+                adapter.onDidSendMessage((msg: DebugProtocolMessage) => {
+                    resolve(msg);
+                });
+            });
+            adapter.handleMessage({
+                seq: 8,
+                type: "request",
+                command: "disconnect",
+                arguments: {},
+            } as unknown as DebugProtocolMessage);
+            const lateResponse = await lateResponsePromise;
+            assert.strictEqual(lateResponse.type, "response");
+            assert.strictEqual(lateResponse.request_seq, 8);
+            assert.strictEqual(lateResponse.success, false);
+            assert.strictEqual(lateResponse.command, "disconnect");
+        } finally {
+            adapter.dispose();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    test("rejects oversized response headers even when header terminator arrives in a single chunk", async () => {
+        const server = net.createServer((socket) => {
+            socket.once("data", () => {
+                const body = JSON.stringify({
+                    seq: 1,
+                    type: "response",
+                    request_seq: 1,
+                    success: true,
+                    command: "initialize",
+                });
+                const padding = "X-Pad: " + "a".repeat(9000) + "\r\n";
+                const oversizedFrame = Buffer.from(`${padding}Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`, "utf8");
+                socket.write(oversizedFrame);
+            });
+        });
+
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+        const port = (server.address() as net.AddressInfo).port;
+        const adapter = new AuthenticatedSocketDebugAdapter(port, VALID_TOKEN, "127.0.0.1");
+
+        try {
+            const receivedMessages: any[] = [];
+            const terminatedPromise = new Promise<void>((resolve) => {
+                adapter.onDidSendMessage((msg: DebugProtocolMessage) => {
+                    const envelope = msg as any;
+                    receivedMessages.push(envelope);
+                    if (envelope.type === "event" && envelope.event === "terminated") {
+                        resolve();
+                    }
+                });
+            });
+
+            adapter.handleMessage({
+                seq: 1,
+                type: "request",
+                command: "initialize",
+                arguments: {},
+            } as unknown as DebugProtocolMessage);
+
+            await terminatedPromise;
+            const resp = receivedMessages.find((m) => m.type === "response" && m.request_seq === 1);
+            assert.ok(resp);
+            assert.strictEqual(resp.success, false);
+            assert.ok(String(resp.message).includes("exceeded maximum length"));
         } finally {
             adapter.dispose();
             await new Promise<void>((resolve) => server.close(() => resolve()));
