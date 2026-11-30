@@ -27,11 +27,15 @@ function frameDapMessage(payload: object): Buffer {
 }
 
 suite("AuthenticatedSocketDebugAdapter", () => {
-    test("rejects invalid ports and CRLF-injected tokens", () => {
+    test("rejects invalid ports, non-loopback hosts, and CRLF-injected tokens", () => {
         assert.throws(() => new AuthenticatedSocketDebugAdapter(0, VALID_TOKEN));
         assert.throws(() => new AuthenticatedSocketDebugAdapter(70000, VALID_TOKEN));
         assert.throws(() => new AuthenticatedSocketDebugAdapter(12345, ""));
         assert.throws(() => new AuthenticatedSocketDebugAdapter(12345, "abc\r\nContent-Length: 2"));
+        assert.throws(() => new AuthenticatedSocketDebugAdapter(12345, VALID_TOKEN, "0.0.0.0"));
+        assert.throws(() => new AuthenticatedSocketDebugAdapter(12345, VALID_TOKEN, "192.168.1.20"));
+        assert.throws(() => new AuthenticatedSocketDebugAdapter(12345, VALID_TOKEN, "remote.example.com"));
+        assert.throws(() => new AuthenticatedSocketDebugAdapter(12345, VALID_TOKEN, "localhost"));
     });
 
     test("sends JavaDebug-Auth prelude before queued DAP frames and handles split UTF-8 responses", async () => {
@@ -53,12 +57,16 @@ suite("AuthenticatedSocketDebugAdapter", () => {
                             greeting: "こんにちは🚀",
                         },
                     });
-                    // Split across an arbitrary multi-byte UTF-8 boundary to verify byte-accurate reassembly.
-                    const splitIndex = responseFrame.length - 7;
-                    socket.write(responseFrame.subarray(0, splitIndex));
+                    // Split across both the \r\n\r\n header terminator AND a multi-byte UTF-8 boundary.
+                    const headerSplit = responseFrame.indexOf("\r\n\r\n") + 2;
+                    const utf8Split = responseFrame.length - 7;
+                    socket.write(responseFrame.subarray(0, headerSplit));
                     setTimeout(() => {
-                        socket.write(responseFrame.subarray(splitIndex));
-                    }, 10);
+                        socket.write(responseFrame.subarray(headerSplit, utf8Split));
+                        setTimeout(() => {
+                            socket.write(responseFrame.subarray(utf8Split));
+                        }, 5);
+                    }, 5);
                 }
             });
         });
@@ -233,7 +241,19 @@ suite("AuthenticatedSocketDebugAdapter", () => {
             assert.strictEqual((legacyDescriptor as DebugAdapterServer).port, port);
             assert.strictEqual((legacyDescriptor as DebugAdapterServer).host, "127.0.0.1");
 
+            (languageServerPlugin as any).startDebugSession = async () => ({
+                protocolVersion: 2,
+                host: "10.0.0.8",
+                port,
+                authToken: VALID_TOKEN,
+            });
+            reportedError = undefined;
+            const nonLoopbackDescriptor = await factory.createDebugAdapterDescriptor({} as any, {} as any);
+            assert.strictEqual(nonLoopbackDescriptor, undefined);
+            assert.ok(reportedError, "Expected non-loopback descriptor host to be rejected.");
+
             (languageServerPlugin as any).startDebugSession = async () => ({ invalid: true });
+            reportedError = undefined;
             const invalidDescriptor = await factory.createDebugAdapterDescriptor({} as any, {} as any);
             assert.strictEqual(invalidDescriptor, undefined);
             assert.ok(reportedError);

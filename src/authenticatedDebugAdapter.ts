@@ -19,6 +19,17 @@ interface IDapEnvelope {
     request_seq?: number;
 }
 
+export function normalizeLoopbackHost(host: string = "127.0.0.1"): string {
+    const trimmed = host.trim();
+    if (trimmed === "127.0.0.1") {
+        return "127.0.0.1";
+    }
+    if (trimmed === "::1" || trimmed === "[::1]" || trimmed === "0:0:0:0:0:0:0:1") {
+        return "::1";
+    }
+    throw new Error(`Invalid non-loopback debug server host: ${host}`);
+}
+
 export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
     public readonly onDidSendMessage: Event<DebugProtocolMessage>;
 
@@ -35,7 +46,8 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
     private terminatedEmitted: boolean = false;
     private lastSocketError: Error | undefined;
     private pendingOutbound: Buffer[] = [];
-    private rawData: Buffer = Buffer.alloc(0);
+    private readChunks: Buffer[] = [];
+    private bufferedBytes: number = 0;
     private contentLength: number = -1;
     private syntheticSeq: number = 1000000;
 
@@ -49,7 +61,7 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
 
         this.port = port;
         this.authToken = authToken;
-        this.host = host;
+        this.host = normalizeLoopbackHost(host);
         this.onDidSendMessage = this.sendMessageEmitter.event;
         this.connect();
     }
@@ -97,7 +109,8 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
         this.disposed = true;
         this.pendingOutbound = [];
         this.inFlightRequests.clear();
-        this.rawData = Buffer.alloc(0);
+        this.readChunks = [];
+        this.bufferedBytes = 0;
         if (this.socket) {
             this.socket.destroy();
             this.socket = undefined;
@@ -150,16 +163,16 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
             return;
         }
 
-        this.rawData = this.rawData.length === 0 ? chunk : Buffer.concat([this.rawData, chunk]);
+        this.readChunks.push(chunk);
+        this.bufferedBytes += chunk.length;
 
         while (!this.disposed) {
             if (this.contentLength >= 0) {
-                if (this.rawData.length < this.contentLength) {
+                if (this.bufferedBytes < this.contentLength) {
                     break;
                 }
 
-                const bodyBytes = this.rawData.subarray(0, this.contentLength);
-                this.rawData = this.rawData.subarray(this.contentLength);
+                const bodyBytes = this.consumeBytes(this.contentLength);
                 this.contentLength = -1;
 
                 try {
@@ -179,9 +192,14 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
                 continue;
             }
 
-            const headerEnd = this.rawData.indexOf(TWO_CRLF);
+            if (this.bufferedBytes === 0) {
+                break;
+            }
+
+            const headerWindow = this.peekPrefix(MAX_HEADER_BYTES + TWO_CRLF_BYTES);
+            const headerEnd = headerWindow.indexOf(TWO_CRLF);
             if (headerEnd === -1) {
-                if (this.rawData.length > MAX_HEADER_BYTES) {
+                if (this.bufferedBytes > MAX_HEADER_BYTES) {
                     this.lastSocketError = new Error("Debug adapter response header exceeded maximum length.");
                     if (this.socket) {
                         this.socket.destroy();
@@ -198,8 +216,8 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
                 break;
             }
 
-            const header = this.rawData.subarray(0, headerEnd).toString("ascii");
-            this.rawData = this.rawData.subarray(headerEnd + TWO_CRLF_BYTES);
+            const headerBytes = this.consumeBytes(headerEnd + TWO_CRLF_BYTES);
+            const header = headerBytes.subarray(0, headerEnd).toString("ascii");
 
             const match = CONTENT_LENGTH_PATTERN.exec(header);
             if (!match) {
@@ -221,6 +239,61 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
 
             this.contentLength = parsedLength;
         }
+    }
+
+    private peekPrefix(maxBytes: number): Buffer {
+        const targetLength = Math.min(this.bufferedBytes, maxBytes);
+        if (targetLength === 0) {
+            return Buffer.alloc(0);
+        }
+        const first = this.readChunks[0];
+        if (first.length >= targetLength) {
+            return first.subarray(0, targetLength);
+        }
+        const out = Buffer.allocUnsafe(targetLength);
+        let offset = 0;
+        for (const piece of this.readChunks) {
+            const toCopy = Math.min(piece.length, targetLength - offset);
+            piece.copy(out, offset, 0, toCopy);
+            offset += toCopy;
+            if (offset >= targetLength) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    private consumeBytes(length: number): Buffer {
+        if (length === 0) {
+            return Buffer.alloc(0);
+        }
+        const first = this.readChunks[0];
+        if (first.length === length) {
+            this.readChunks.shift();
+            this.bufferedBytes -= length;
+            return first;
+        }
+        if (first.length > length) {
+            const slice = first.subarray(0, length);
+            this.readChunks[0] = first.subarray(length);
+            this.bufferedBytes -= length;
+            return slice;
+        }
+        const result = Buffer.allocUnsafe(length);
+        let offset = 0;
+        while (offset < length) {
+            const head = this.readChunks[0];
+            const toCopy = Math.min(head.length, length - offset);
+            head.copy(result, offset, 0, toCopy);
+            if (toCopy === head.length) {
+                this.readChunks.shift();
+            } else {
+                this.readChunks[0] = head.subarray(toCopy);
+            }
+            offset += toCopy;
+        }
+        this.bufferedBytes -= length;
+        return result;
     }
 
     private getSocketClosedReason(): string {

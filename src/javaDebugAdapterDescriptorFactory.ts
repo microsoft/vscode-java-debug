@@ -9,7 +9,7 @@ import {
     DebugAdapterServer,
     DebugSession,
 } from "vscode";
-import { AuthenticatedSocketDebugAdapter } from "./authenticatedDebugAdapter";
+import { AuthenticatedSocketDebugAdapter, normalizeLoopbackHost } from "./authenticatedDebugAdapter";
 import { Type } from "./javaLogger";
 import { IDebugSessionDescriptor, startDebugSession } from "./languageServerPlugin";
 import { convertErrorToMessage, showErrorMessageWithTroubleshooting } from "./utility";
@@ -21,7 +21,7 @@ export class JavaDebugAdapterDescriptorFactory implements DebugAdapterDescriptor
         try {
             const sessionDescriptor = await startDebugSession();
             if (isAuthenticatedSessionDescriptor(sessionDescriptor)) {
-                const host = sessionDescriptor.host || "127.0.0.1";
+                const host = normalizeLoopbackHost(sessionDescriptor.host || "127.0.0.1");
                 return new DebugAdapterInlineImplementation(
                     new AuthenticatedSocketDebugAdapter(sessionDescriptor.port, sessionDescriptor.authToken, host));
             } else if (typeof sessionDescriptor === "number" && sessionDescriptor > 0) {
