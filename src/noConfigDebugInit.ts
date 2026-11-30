@@ -156,6 +156,7 @@ export async function registerNoConfigDebug(
                 }
 
                 const clientPort = jsonData.client.port;
+                const clientHost = jsonData.client.host === '127.0.0.1' ? '127.0.0.1' : 'localhost';
 
                 // Validate port number
                 if (!clientPort || typeof clientPort !== 'number' || clientPort < 1 || clientPort > 65535) {
@@ -187,7 +188,7 @@ export async function registerNoConfigDebug(
                         type: 'java',
                         request: 'attach',
                         name: 'Attach to Java (No-Config)',
-                        hostName: 'localhost',
+                        hostName: clientHost,
                         port: clientPort,
                     },
                     options,

@@ -1,0 +1,206 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT license.
+
+import * as assert from "assert";
+import { spawnSync } from "child_process";
+import * as fs from "fs";
+import * as net from "net";
+import * as os from "os";
+import * as path from "path";
+import {
+    DebugAdapterInlineImplementation,
+    DebugAdapterServer,
+    DebugProtocolMessage,
+} from "vscode";
+
+import { AuthenticatedSocketDebugAdapter } from "../src/authenticatedDebugAdapter";
+import { JavaDebugAdapterDescriptorFactory } from "../src/javaDebugAdapterDescriptorFactory";
+import * as languageServerPlugin from "../src/languageServerPlugin";
+import * as utility from "../src/utility";
+
+const VALID_TOKEN = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+function frameDapMessage(payload: object): Buffer {
+    const bodyBytes = Buffer.from(JSON.stringify(payload), "utf8");
+    const headerBytes = Buffer.from(`Content-Length: ${bodyBytes.length}\r\n\r\n`, "ascii");
+    return Buffer.concat([headerBytes, bodyBytes]);
+}
+
+suite("AuthenticatedSocketDebugAdapter", () => {
+    test("rejects invalid ports and CRLF-injected tokens", () => {
+        assert.throws(() => new AuthenticatedSocketDebugAdapter(0, VALID_TOKEN));
+        assert.throws(() => new AuthenticatedSocketDebugAdapter(70000, VALID_TOKEN));
+        assert.throws(() => new AuthenticatedSocketDebugAdapter(12345, ""));
+        assert.throws(() => new AuthenticatedSocketDebugAdapter(12345, "abc\r\nContent-Length: 2"));
+    });
+
+    test("sends JavaDebug-Auth prelude before queued DAP frames and handles split UTF-8 responses", async () => {
+        let receivedRaw = Buffer.alloc(0);
+        const expectedHandshake = `JavaDebug-Auth: ${VALID_TOKEN}\r\n\r\n`;
+
+        const server = net.createServer((socket) => {
+            socket.on("data", (chunk: Buffer) => {
+                receivedRaw = Buffer.concat([receivedRaw, chunk]);
+                const rawText = receivedRaw.toString("utf8");
+                if (rawText.startsWith(expectedHandshake) && rawText.includes("\"command\":\"initialize\"")) {
+                    const responseFrame = frameDapMessage({
+                        seq: 1,
+                        type: "response",
+                        request_seq: 1,
+                        success: true,
+                        command: "initialize",
+                        body: {
+                            greeting: "こんにちは🚀",
+                        },
+                    });
+                    // Split across an arbitrary multi-byte UTF-8 boundary to verify byte-accurate reassembly.
+                    const splitIndex = responseFrame.length - 7;
+                    socket.write(responseFrame.subarray(0, splitIndex));
+                    setTimeout(() => {
+                        socket.write(responseFrame.subarray(splitIndex));
+                    }, 10);
+                }
+            });
+        });
+
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+        const port = (server.address() as net.AddressInfo).port;
+        const adapter = new AuthenticatedSocketDebugAdapter(port, VALID_TOKEN, "127.0.0.1");
+
+        try {
+            const responsePromise = new Promise<any>((resolve) => {
+                adapter.onDidSendMessage((msg: DebugProtocolMessage) => {
+                    resolve(msg);
+                });
+            });
+
+            // Queue message immediately before connect callback completes.
+            adapter.handleMessage({
+                seq: 1,
+                type: "request",
+                command: "initialize",
+                arguments: { adapterID: "java" },
+            } as unknown as DebugProtocolMessage);
+
+            const response = await responsePromise;
+            assert.strictEqual(response.type, "response");
+            assert.strictEqual(response.success, true);
+            assert.strictEqual(response.body.greeting, "こんにちは🚀");
+            assert.ok(receivedRaw.toString("utf8").startsWith(expectedHandshake));
+        } finally {
+            adapter.dispose();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    test("fails pending requests and emits terminated when server rejects handshake and closes socket", async () => {
+        const server = net.createServer((socket) => {
+            socket.on("data", () => {
+                socket.destroy();
+            });
+        });
+
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+        const port = (server.address() as net.AddressInfo).port;
+        const adapter = new AuthenticatedSocketDebugAdapter(port, VALID_TOKEN, "127.0.0.1");
+
+        try {
+            const receivedMessages: any[] = [];
+            const terminatedPromise = new Promise<void>((resolve) => {
+                adapter.onDidSendMessage((msg: DebugProtocolMessage) => {
+                    const envelope = msg as any;
+                    receivedMessages.push(envelope);
+                    if (envelope.type === "event" && envelope.event === "terminated") {
+                        resolve();
+                    }
+                });
+            });
+
+            adapter.handleMessage({
+                seq: 7,
+                type: "request",
+                command: "initialize",
+                arguments: {},
+            } as unknown as DebugProtocolMessage);
+
+            await terminatedPromise;
+            const failedInit = receivedMessages.find((m) => m.type === "response" && m.request_seq === 7);
+            assert.ok(failedInit, "Expected pending initialize request to receive a synthetic error response.");
+            assert.strictEqual(failedInit.success, false);
+            assert.strictEqual(failedInit.command, "initialize");
+        } finally {
+            adapter.dispose();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    test("JavaDebugAdapterDescriptorFactory returns inline authenticated adapter for protocol v2 and loopback server for legacy port", async () => {
+        const server = net.createServer((socket) => socket.destroy());
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+        const port = (server.address() as net.AddressInfo).port;
+
+        const origStart = languageServerPlugin.startDebugSession;
+        const origShowErr = utility.showErrorMessageWithTroubleshooting;
+        let reportedError: any;
+
+        try {
+            (languageServerPlugin as any).startDebugSession = async () => ({
+                protocolVersion: 2,
+                host: "127.0.0.1",
+                port,
+                authToken: VALID_TOKEN,
+            });
+            (utility as any).showErrorMessageWithTroubleshooting = (msg: any) => {
+                reportedError = msg;
+            };
+
+            const factory = new JavaDebugAdapterDescriptorFactory();
+            const v2Descriptor = await factory.createDebugAdapterDescriptor({} as any, {} as any);
+            assert.ok(v2Descriptor instanceof DebugAdapterInlineImplementation);
+            ((v2Descriptor as any).implementation as AuthenticatedSocketDebugAdapter).dispose();
+
+            (languageServerPlugin as any).startDebugSession = async () => port;
+            const legacyDescriptor = await factory.createDebugAdapterDescriptor({} as any, {} as any);
+            assert.ok(legacyDescriptor instanceof DebugAdapterServer);
+            assert.strictEqual((legacyDescriptor as DebugAdapterServer).port, port);
+            assert.strictEqual((legacyDescriptor as DebugAdapterServer).host, "127.0.0.1");
+
+            (languageServerPlugin as any).startDebugSession = async () => ({ invalid: true });
+            const invalidDescriptor = await factory.createDebugAdapterDescriptor({} as any, {} as any);
+            assert.strictEqual(invalidDescriptor, undefined);
+            assert.ok(reportedError);
+        } finally {
+            (languageServerPlugin as any).startDebugSession = origStart;
+            (utility as any).showErrorMessageWithTroubleshooting = origShowErr;
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    test("jdwp-wrapper.js captures real JVM loopback JDWP port and writes 127.0.0.1 endpoint file", function() {
+        this.timeout(15000);
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "jdwp-wrapper-test-"));
+        const endpointFile = path.join(tempDir, "endpoint.txt");
+        const wrapperScript = path.resolve(__dirname, "../../bundled/scripts/noConfigScripts/jdwp-wrapper.js");
+
+        try {
+            const result = spawnSync(process.execPath, [wrapperScript, "-version"], {
+                env: {
+                    ...process.env,
+                    JAVA_TOOL_OPTIONS: "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0",
+                    VSCODE_JDWP_ADAPTER_ENDPOINTS: endpointFile,
+                },
+                encoding: "utf8",
+                timeout: 15000,
+            });
+
+            assert.strictEqual(result.status, 0, `jdwp-wrapper failed: ${result.stderr}`);
+            assert.ok(fs.existsSync(endpointFile), "Expected jdwp-wrapper.js to create endpoint.txt");
+            const endpointJson = JSON.parse(fs.readFileSync(endpointFile, "utf8"));
+            assert.strictEqual(endpointJson.client.host, "127.0.0.1");
+            assert.strictEqual(typeof endpointJson.client.port, "number");
+            assert.ok(endpointJson.client.port > 0 && endpointJson.client.port <= 65535);
+        } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
+});

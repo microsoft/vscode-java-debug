@@ -11,7 +11,7 @@ $oldJdwpAdapterEndpoints = $env:JDWP_ADAPTER_ENDPOINTS
 try {
     # Set environment variables only for this debugjava invocation
     $env:JDWP_ADAPTER_ENDPOINTS = $env:VSCODE_JDWP_ADAPTER_ENDPOINTS
-    $env:JAVA_TOOL_OPTIONS = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=0"
+    $env:JAVA_TOOL_OPTIONS = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0"
 
     # Use Node.js wrapper to capture JDWP port
     & node (Join-Path $scriptDir "jdwp-wrapper.js") $args

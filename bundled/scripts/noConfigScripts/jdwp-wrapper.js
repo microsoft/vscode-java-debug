@@ -85,7 +85,7 @@ if (!isDebugEnabled) {
     setupSignalHandlers(child);
 
     let portCaptured = false;
-    const jdwpPortRegex = /Listening for transport dt_socket at address:\s*(\d+)/;
+    const jdwpPortRegex = /Listening for transport dt_socket at address:\s*(?:127\.0\.0\.1:|localhost:|\[::1\]:)?(\d+)/;
 
     // Shared function to capture JDWP port from output
     const capturePort = (output) => {
@@ -106,7 +106,7 @@ if (!isDebugEnabled) {
             // Write port to endpoint file
             const endpointData = JSON.stringify({
                 client: {
-                    host: 'localhost',
+                    host: '127.0.0.1',
                     port: port
                 }
             });
