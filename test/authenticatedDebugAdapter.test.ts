@@ -57,9 +57,11 @@ suite("AuthenticatedSocketDebugAdapter", () => {
                             greeting: "こんにちは🚀",
                         },
                     });
-                    // Split across both the \r\n\r\n header terminator AND a multi-byte UTF-8 boundary.
+                    // Split across both the \r\n\r\n header terminator AND the middle of the 4-byte 🚀 UTF-8 sequence.
                     const headerSplit = responseFrame.indexOf("\r\n\r\n") + 2;
-                    const utf8Split = responseFrame.length - 7;
+                    const emojiIndex = responseFrame.indexOf(Buffer.from("🚀", "utf8"));
+                    assert.ok(emojiIndex > headerSplit, "Expected 4-byte emoji after header terminator");
+                    const utf8Split = emojiIndex + 2;
                     socket.write(responseFrame.subarray(0, headerSplit));
                     setTimeout(() => {
                         socket.write(responseFrame.subarray(headerSplit, utf8Split));
