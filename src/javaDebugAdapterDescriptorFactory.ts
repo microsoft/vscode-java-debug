@@ -9,10 +9,13 @@ import {
     DebugAdapterServer,
     DebugSession,
 } from "vscode";
+import * as telemetryWrapper from "vscode-extension-telemetry-wrapper";
 import { AuthenticatedSocketDebugAdapter, normalizeLoopbackHost } from "./authenticatedDebugAdapter";
 import { Type } from "./javaLogger";
 import { IDebugSessionDescriptor, startDebugSession } from "./languageServerPlugin";
 import { convertErrorToMessage, showErrorMessageWithTroubleshooting } from "./utility";
+
+export type DebugSessionProtocol = "v2" | "v1_legacy_fallback";
 
 export class JavaDebugAdapterDescriptorFactory implements DebugAdapterDescriptorFactory {
     public async createDebugAdapterDescriptor(_session: DebugSession,
@@ -22,9 +25,11 @@ export class JavaDebugAdapterDescriptorFactory implements DebugAdapterDescriptor
             const sessionDescriptor = await startDebugSession();
             if (isAuthenticatedSessionDescriptor(sessionDescriptor)) {
                 const host = normalizeLoopbackHost(sessionDescriptor.host || "127.0.0.1");
-                return new DebugAdapterInlineImplementation(
-                    new AuthenticatedSocketDebugAdapter(sessionDescriptor.port, sessionDescriptor.authToken, host));
+                const adapter = new AuthenticatedSocketDebugAdapter(sessionDescriptor.port, sessionDescriptor.authToken, host);
+                recordSessionProtocol("v2");
+                return new DebugAdapterInlineImplementation(adapter);
             } else if (typeof sessionDescriptor === "number" && sessionDescriptor > 0) {
+                recordSessionProtocol("v1_legacy_fallback");
                 return new DebugAdapterServer(sessionDescriptor, "127.0.0.1");
             } else {
                 // Information for diagnostic:
@@ -41,6 +46,17 @@ export class JavaDebugAdapterDescriptorFactory implements DebugAdapterDescriptor
         };
         showErrorMessageWithTroubleshooting(message);
         return undefined;
+    }
+}
+
+function recordSessionProtocol(protocol: DebugSessionProtocol): void {
+    try {
+        telemetryWrapper.sendInfo("", {
+            operationName: "dapSessionProtocol",
+            protocol,
+        });
+    } catch (_err) {
+        // Telemetry must never interfere with debug session startup.
     }
 }
 

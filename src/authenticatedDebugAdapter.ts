@@ -3,6 +3,7 @@
 
 import * as net from "net";
 import { DebugAdapter, DebugProtocolMessage, Event, EventEmitter } from "vscode";
+import * as telemetryWrapper from "vscode-extension-telemetry-wrapper";
 
 const AUTH_HEADER_PREFIX = "JavaDebug-Auth: ";
 const TWO_CRLF = "\r\n\r\n";
@@ -10,6 +11,21 @@ const TWO_CRLF_BYTES = 4;
 const MAX_HEADER_BYTES = 8 * 1024;
 const MAX_CONTENT_BYTES = 32 * 1024 * 1024;
 const CONTENT_LENGTH_PATTERN = /Content-Length:\s*(\d+)/i;
+const ERROR_CODE_PATTERN = /^[A-Za-z0-9_]{1,64}$/;
+
+export type DapAuthHandshakeOutcome = "success" | "failure" | "cancelled";
+export type DapAuthHandshakeFailureReason =
+    | "closed_before_first_response"
+    | "socket_error"
+    | "frame_error"
+    | "disposed_before_first_response";
+
+function sanitizeErrorCode(code: unknown): string | undefined {
+    if (typeof code !== "string" || code.length === 0) {
+        return undefined;
+    }
+    return ERROR_CODE_PATTERN.test(code) ? code : "UNKNOWN";
+}
 
 interface IDapEnvelope {
     seq?: number;
@@ -38,12 +54,16 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
     private readonly port: number;
     private readonly authToken: string;
     private readonly inFlightRequests = new Map<number, string>();
+    private readonly connectStartHrTime: [number, number];
 
     private socket: net.Socket | undefined;
     private connected: boolean = false;
     private socketClosed: boolean = false;
     private disposed: boolean = false;
     private terminatedEmitted: boolean = false;
+    private handshakeTelemetryReported: boolean = false;
+    private handshakeFailureReason: DapAuthHandshakeFailureReason | undefined;
+    private handshakeErrorCode: string | undefined;
     private lastSocketError: Error | undefined;
     private pendingOutbound: Buffer[] = [];
     private readChunks: Buffer[] = [];
@@ -63,6 +83,7 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
         this.authToken = authToken;
         this.host = normalizeLoopbackHost(host);
         this.onDidSendMessage = this.sendMessageEmitter.event;
+        this.connectStartHrTime = process.hrtime();
         this.connect();
     }
 
@@ -107,6 +128,13 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
             return;
         }
         this.disposed = true;
+        if (!this.handshakeTelemetryReported) {
+            if (this.handshakeFailureReason) {
+                this.reportHandshakeOutcome("failure", this.handshakeFailureReason);
+            } else {
+                this.reportHandshakeOutcome("cancelled", "disposed_before_first_response");
+            }
+        }
         this.pendingOutbound = [];
         this.inFlightRequests.clear();
         this.readChunks = [];
@@ -144,8 +172,14 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
             this.handleData(chunk);
         });
 
-        socket.on("error", (err: Error) => {
+        socket.on("error", (err: NodeJS.ErrnoException) => {
             this.lastSocketError = err;
+            if (!this.handshakeFailureReason) {
+                this.handshakeFailureReason = "socket_error";
+            }
+            if (!this.handshakeErrorCode) {
+                this.handshakeErrorCode = sanitizeErrorCode(err && err.code);
+            }
         });
 
         socket.on("close", () => {
@@ -153,6 +187,7 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
             this.socketClosed = true;
             this.pendingOutbound = [];
             if (!this.disposed) {
+                this.reportHandshakeOutcome("failure", this.handshakeFailureReason || "closed_before_first_response");
                 this.failPendingRequestsAndTerminate();
             }
         });
@@ -179,14 +214,13 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
                     const parsed = JSON.parse(bodyBytes.toString("utf8")) as IDapEnvelope;
                     if (parsed && parsed.type === "response" && typeof parsed.request_seq === "number") {
                         this.inFlightRequests.delete(parsed.request_seq);
+                        this.reportHandshakeOutcome("success");
                     } else if (parsed && parsed.type === "event" && parsed.event === "terminated") {
                         this.terminatedEmitted = true;
                     }
                     this.sendMessageEmitter.fire(parsed as unknown as DebugProtocolMessage);
                 } catch (_err) {
-                    if (this.socket) {
-                        this.socket.destroy();
-                    }
+                    this.failWithFrameError("Debug adapter response contained invalid JSON.");
                     break;
                 }
                 continue;
@@ -200,19 +234,13 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
             const headerEnd = headerWindow.indexOf(TWO_CRLF);
             if (headerEnd === -1) {
                 if (this.bufferedBytes > MAX_HEADER_BYTES) {
-                    this.lastSocketError = new Error("Debug adapter response header exceeded maximum length.");
-                    if (this.socket) {
-                        this.socket.destroy();
-                    }
+                    this.failWithFrameError("Debug adapter response header exceeded maximum length.");
                 }
                 break;
             }
 
             if (headerEnd + TWO_CRLF_BYTES > MAX_HEADER_BYTES) {
-                this.lastSocketError = new Error("Debug adapter response header exceeded maximum length.");
-                if (this.socket) {
-                    this.socket.destroy();
-                }
+                this.failWithFrameError("Debug adapter response header exceeded maximum length.");
                 break;
             }
 
@@ -221,23 +249,51 @@ export class AuthenticatedSocketDebugAdapter implements DebugAdapter {
 
             const match = CONTENT_LENGTH_PATTERN.exec(header);
             if (!match) {
-                this.lastSocketError = new Error("Debug adapter response missing Content-Length header.");
-                if (this.socket) {
-                    this.socket.destroy();
-                }
+                this.failWithFrameError("Debug adapter response missing Content-Length header.");
                 break;
             }
 
             const parsedLength = Number.parseInt(match[1], 10);
             if (!Number.isSafeInteger(parsedLength) || parsedLength < 0 || parsedLength > MAX_CONTENT_BYTES) {
-                this.lastSocketError = new Error(`Debug adapter Content-Length out of bounds: ${match[1]}`);
-                if (this.socket) {
-                    this.socket.destroy();
-                }
+                this.failWithFrameError(`Debug adapter Content-Length out of bounds: ${match[1]}`);
                 break;
             }
 
             this.contentLength = parsedLength;
+        }
+    }
+
+    private failWithFrameError(errorMessage: string): void {
+        if (!this.handshakeFailureReason) {
+            this.handshakeFailureReason = "frame_error";
+        }
+        this.lastSocketError = new Error(errorMessage);
+        if (this.socket) {
+            this.socket.destroy();
+        }
+    }
+
+    private reportHandshakeOutcome(outcome: DapAuthHandshakeOutcome, reason?: DapAuthHandshakeFailureReason): void {
+        if (this.handshakeTelemetryReported) {
+            return;
+        }
+        this.handshakeTelemetryReported = true;
+        const elapsed = process.hrtime(this.connectStartHrTime);
+        const durationMs = Math.max(0, Math.round(elapsed[0] * 1000 + elapsed[1] / 1e6));
+        const properties: { [key: string]: string } = {
+            operationName: "dapAuthHandshake",
+            outcome,
+        };
+        if (reason) {
+            properties.reason = reason;
+        }
+        if (outcome === "failure" && reason === "socket_error" && this.handshakeErrorCode) {
+            properties.errorCode = this.handshakeErrorCode;
+        }
+        try {
+            telemetryWrapper.sendInfo("", properties, { durationMs });
+        } catch (_err) {
+            // Telemetry must never interfere with debug adapter execution.
         }
     }
 

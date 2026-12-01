@@ -12,6 +12,7 @@ import {
     DebugAdapterServer,
     DebugProtocolMessage,
 } from "vscode";
+import * as telemetryWrapper from "vscode-extension-telemetry-wrapper";
 
 import { AuthenticatedSocketDebugAdapter } from "../src/authenticatedDebugAdapter";
 import { JavaDebugAdapterDescriptorFactory } from "../src/javaDebugAdapterDescriptorFactory";
@@ -291,6 +292,226 @@ suite("AuthenticatedSocketDebugAdapter", () => {
             assert.ok(endpointJson.client.port > 0 && endpointJson.client.port <= 65535);
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
+
+    test("emits a single dapAuthHandshake success event with durationMs and no token or payload", async () => {
+        const recorded: { operationId: string; properties: any; measurements: any }[] = [];
+        const origSendInfo = telemetryWrapper.sendInfo;
+        (telemetryWrapper as any).sendInfo = (operationId: string, properties: any, measurements?: any) => {
+            recorded.push({ operationId, properties, measurements });
+        };
+
+        const server = net.createServer((socket) => {
+            let buf = "";
+            socket.on("data", (chunk: Buffer) => {
+                buf += chunk.toString("utf8");
+                if (buf.includes("\"command\":\"initialize\"")) {
+                    buf = "";
+                    socket.write(frameDapMessage({
+                        seq: 1,
+                        type: "response",
+                        request_seq: 1,
+                        success: true,
+                        command: "initialize",
+                    }));
+                    socket.write(frameDapMessage({
+                        seq: 2,
+                        type: "response",
+                        request_seq: 2,
+                        success: true,
+                        command: "configurationDone",
+                    }));
+                }
+            });
+        });
+
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+        const port = (server.address() as net.AddressInfo).port;
+        const adapter = new AuthenticatedSocketDebugAdapter(port, VALID_TOKEN, "127.0.0.1");
+
+        try {
+            let responsesSeen = 0;
+            const bothResponses = new Promise<void>((resolve) => {
+                adapter.onDidSendMessage((msg: DebugProtocolMessage) => {
+                    if ((msg as any).type === "response") {
+                        responsesSeen++;
+                        if (responsesSeen === 2) {
+                            resolve();
+                        }
+                    }
+                });
+            });
+            adapter.handleMessage({
+                seq: 1,
+                type: "request",
+                command: "initialize",
+                arguments: {},
+            } as unknown as DebugProtocolMessage);
+            await bothResponses;
+
+            // Dispose after success must not emit a duplicate telemetry event.
+            adapter.dispose();
+
+            const handshakeEvents = recorded.filter((e) => e.properties && e.properties.operationName === "dapAuthHandshake");
+            assert.strictEqual(handshakeEvents.length, 1);
+            assert.strictEqual(handshakeEvents[0].properties.outcome, "success");
+            assert.strictEqual(handshakeEvents[0].properties.reason, undefined);
+            assert.strictEqual(handshakeEvents[0].properties.errorCode, undefined);
+            assert.strictEqual(typeof handshakeEvents[0].measurements.durationMs, "number");
+            assert.ok(handshakeEvents[0].measurements.durationMs >= 0);
+            const serialized = JSON.stringify(handshakeEvents[0]);
+            assert.ok(!serialized.includes(VALID_TOKEN), "Telemetry must not contain auth token.");
+        } finally {
+            adapter.dispose();
+            (telemetryWrapper as any).sendInfo = origSendInfo;
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    test("emits a single dapAuthHandshake failure event for closed_before_first_response, socket_error, and frame_error", async () => {
+        const recorded: { operationId: string; properties: any; measurements: any }[] = [];
+        const origSendInfo = telemetryWrapper.sendInfo;
+        (telemetryWrapper as any).sendInfo = (operationId: string, properties: any, measurements?: any) => {
+            recorded.push({ operationId, properties, measurements });
+        };
+
+        try {
+            // 1. Clean FIN before first response -> closed_before_first_response.
+            const finServer = net.createServer((socket) => {
+                socket.resume();
+                socket.end();
+            });
+            await new Promise<void>((resolve) => finServer.listen(0, "127.0.0.1", () => resolve()));
+            const finPort = (finServer.address() as net.AddressInfo).port;
+            const finAdapter = new AuthenticatedSocketDebugAdapter(finPort, VALID_TOKEN, "127.0.0.1");
+            try {
+                await new Promise<void>((resolve) => {
+                    finAdapter.onDidSendMessage((msg: DebugProtocolMessage) => {
+                        if ((msg as any).type === "event" && (msg as any).event === "terminated") {
+                            resolve();
+                        }
+                    });
+                });
+            } finally {
+                finAdapter.dispose();
+                await new Promise<void>((resolve) => finServer.close(() => resolve()));
+            }
+            let events = recorded.filter((e) => e.properties && e.properties.operationName === "dapAuthHandshake");
+            assert.strictEqual(events.length, 1);
+            assert.strictEqual(events[0].properties.outcome, "failure");
+            assert.strictEqual(events[0].properties.reason, "closed_before_first_response");
+            assert.strictEqual(typeof events[0].measurements.durationMs, "number");
+
+            // 2. Connection refused -> socket_error + ECONNREFUSED.
+            recorded.length = 0;
+            const closedServer = net.createServer();
+            await new Promise<void>((resolve) => closedServer.listen(0, "127.0.0.1", () => resolve()));
+            const refusedPort = (closedServer.address() as net.AddressInfo).port;
+            await new Promise<void>((resolve) => closedServer.close(() => resolve()));
+
+            const refusedAdapter = new AuthenticatedSocketDebugAdapter(refusedPort, VALID_TOKEN, "127.0.0.1");
+            try {
+                await new Promise<void>((resolve) => {
+                    refusedAdapter.onDidSendMessage((msg: DebugProtocolMessage) => {
+                        if ((msg as any).type === "event" && (msg as any).event === "terminated") {
+                            resolve();
+                        }
+                    });
+                });
+            } finally {
+                refusedAdapter.dispose();
+            }
+            events = recorded.filter((e) => e.properties && e.properties.operationName === "dapAuthHandshake");
+            assert.strictEqual(events.length, 1);
+            assert.strictEqual(events[0].properties.outcome, "failure");
+            assert.strictEqual(events[0].properties.reason, "socket_error");
+            assert.strictEqual(events[0].properties.errorCode, "ECONNREFUSED");
+            assert.strictEqual(typeof events[0].measurements.durationMs, "number");
+
+            // 3. Invalid JSON frame before first response -> frame_error.
+            recorded.length = 0;
+            const badFrameServer = net.createServer((socket) => {
+                socket.once("data", () => {
+                    const invalidJson = "{not-valid-json";
+                    socket.write(Buffer.from(`Content-Length: ${Buffer.byteLength(invalidJson)}\r\n\r\n${invalidJson}`, "utf8"));
+                });
+            });
+            await new Promise<void>((resolve) => badFrameServer.listen(0, "127.0.0.1", () => resolve()));
+            const badFramePort = (badFrameServer.address() as net.AddressInfo).port;
+            const badFrameAdapter = new AuthenticatedSocketDebugAdapter(badFramePort, VALID_TOKEN, "127.0.0.1");
+            try {
+                await new Promise<void>((resolve) => {
+                    badFrameAdapter.onDidSendMessage((msg: DebugProtocolMessage) => {
+                        if ((msg as any).type === "event" && (msg as any).event === "terminated") {
+                            resolve();
+                        }
+                    });
+                });
+            } finally {
+                badFrameAdapter.dispose();
+                await new Promise<void>((resolve) => badFrameServer.close(() => resolve()));
+            }
+            events = recorded.filter((e) => e.properties && e.properties.operationName === "dapAuthHandshake");
+            assert.strictEqual(events.length, 1);
+            assert.strictEqual(events[0].properties.outcome, "failure");
+            assert.strictEqual(events[0].properties.reason, "frame_error");
+            assert.strictEqual(typeof events[0].measurements.durationMs, "number");
+        } finally {
+            (telemetryWrapper as any).sendInfo = origSendInfo;
+        }
+    });
+
+    test("JavaDebugAdapterDescriptorFactory records v2 and v1_legacy_fallback protocol telemetry", async () => {
+        const server = net.createServer((socket) => socket.destroy());
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+        const port = (server.address() as net.AddressInfo).port;
+
+        const origStart = languageServerPlugin.startDebugSession;
+        const origShowErr = utility.showErrorMessageWithTroubleshooting;
+        const origSendInfo = telemetryWrapper.sendInfo;
+        const protocolEvents: string[] = [];
+
+        try {
+            (utility as any).showErrorMessageWithTroubleshooting = () => { /* noop */ };
+            (telemetryWrapper as any).sendInfo = (_operationId: string, properties: any) => {
+                if (properties && properties.operationName === "dapSessionProtocol") {
+                    protocolEvents.push(properties.protocol);
+                }
+            };
+
+            const factory = new JavaDebugAdapterDescriptorFactory();
+
+            (languageServerPlugin as any).startDebugSession = async () => ({
+                protocolVersion: 2,
+                host: "127.0.0.1",
+                port,
+                authToken: VALID_TOKEN,
+            });
+            const v2Descriptor = await factory.createDebugAdapterDescriptor({} as any, {} as any);
+            assert.ok(v2Descriptor instanceof DebugAdapterInlineImplementation);
+            ((v2Descriptor as any).implementation as AuthenticatedSocketDebugAdapter).dispose();
+
+            (languageServerPlugin as any).startDebugSession = async () => port;
+            const legacyDescriptor = await factory.createDebugAdapterDescriptor({} as any, {} as any);
+            assert.ok(legacyDescriptor instanceof DebugAdapterServer);
+
+            // Rejected non-loopback descriptor must not record a protocol usage event.
+            (languageServerPlugin as any).startDebugSession = async () => ({
+                protocolVersion: 2,
+                host: "10.0.0.8",
+                port,
+                authToken: VALID_TOKEN,
+            });
+            const rejectedDescriptor = await factory.createDebugAdapterDescriptor({} as any, {} as any);
+            assert.strictEqual(rejectedDescriptor, undefined);
+
+            assert.deepStrictEqual(protocolEvents, ["v2", "v1_legacy_fallback"]);
+        } finally {
+            (languageServerPlugin as any).startDebugSession = origStart;
+            (utility as any).showErrorMessageWithTroubleshooting = origShowErr;
+            (telemetryWrapper as any).sendInfo = origSendInfo;
+            await new Promise<void>((resolve) => server.close(() => resolve()));
         }
     });
 });
