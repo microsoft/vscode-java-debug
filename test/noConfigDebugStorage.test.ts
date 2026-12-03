@@ -488,4 +488,37 @@ suite("No-Config Debug workspace storage", () => {
         assert.strictEqual(fs.existsSync(endpoint), false);
         assert.strictEqual(errors.length, 0);
     });
+
+    test("forwards explicit IPv4 loopback client.host to startDebugging attach configuration", async () => {
+        assert.ok(await register());
+        const endpoint = endpointPath();
+        const configurations: (vscode.DebugConfiguration | string)[] = [];
+        replaceProperty(vscode.debug, "startDebugging", async (
+            _folder: vscode.WorkspaceFolder | undefined, configuration: vscode.DebugConfiguration | string,
+        ) => {
+            configurations.push(configuration);
+            return true;
+        });
+        const originalUnlink = fs.promises.unlink;
+        let finishCleanup: () => void = () => { };
+        const cleanedUp = new Promise<void>((resolve) => { finishCleanup = resolve; });
+        replaceProperty(fs.promises, "unlink", async (file: fs.PathLike) => {
+            await originalUnlink(file);
+            finishCleanup();
+        });
+
+        await fs.promises.writeFile(endpoint, JSON.stringify({ client: { host: "127.0.0.1", port: 54322 } }));
+        created.fire(vscode.Uri.file(endpoint));
+        await cleanedUp;
+
+        assert.deepStrictEqual(configurations, [{
+            type: "java",
+            request: "attach",
+            name: "Attach to Java (No-Config)",
+            hostName: "127.0.0.1",
+            port: 54322,
+        }]);
+        assert.strictEqual(fs.existsSync(endpoint), false);
+        assert.strictEqual(errors.length, 0);
+    });
 });

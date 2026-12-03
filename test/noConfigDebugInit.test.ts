@@ -103,4 +103,23 @@ suite("No-Config Debug scripts", () => {
 
         await ensureDebugJavaScriptExecutable(missingScriptPath, "win32");
     });
+
+    test("all bundled no-config debug scripts bind JDWP strictly to 127.0.0.1:0", async () => {
+        const scriptsDir = path.resolve(__dirname, "../../bundled/scripts/noConfigScripts");
+        for (const scriptName of ["debugjava", "debugjava.fish", "debugjava.ps1", "debugjava.bat"]) {
+            const contents = await fs.promises.readFile(path.join(scriptsDir, scriptName), "utf8");
+            assert.ok(
+                contents.includes("address=127.0.0.1:0"),
+                `Expected ${scriptName} to bind JDWP to 127.0.0.1:0`,
+            );
+            assert.strictEqual(
+                contents.includes("address=0"),
+                false,
+                `Expected ${scriptName} not to use wildcard address=0`,
+            );
+        }
+
+        const fishContents = await fs.promises.readFile(path.join(scriptsDir, "debugjava.fish"), "utf8");
+        assert.strictEqual(fishContents.includes("\r"), false);
+    });
 });

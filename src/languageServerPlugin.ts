@@ -47,8 +47,17 @@ export async function resolveMainMethod(uri: vscode.Uri, token?: vscode.Cancella
     return <IMainMethod[]> await commands.executeJavaLanguageServerCommand(commands.JAVA_RESOLVE_MAINMETHOD, uri.toString());
 }
 
-export function startDebugSession() {
-    return commands.executeJavaLanguageServerCommand(commands.JAVA_START_DEBUGSESSION);
+export interface IDebugSessionDescriptor {
+    readonly host?: string;
+    readonly port: number;
+    readonly authToken: string;
+    readonly protocolVersion?: number;
+}
+
+export function startDebugSession(): Promise<IDebugSessionDescriptor | number> {
+    return <Promise<IDebugSessionDescriptor | number>>commands.executeJavaLanguageServerCommand(
+        commands.JAVA_START_DEBUGSESSION,
+        JSON.stringify({ protocolVersion: 2 }));
 }
 
 export function resolveClasspath(mainClass: string, projectName: string, scope?: string) {
