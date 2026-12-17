@@ -4,6 +4,17 @@ All notable changes to the "vscode-java-debugger" extension will be documented i
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.60.1 - 2026-12-17
+### Added
+- Support DAP `terminate` requests so launched debug sessions can terminate gracefully while keeping shutdown hooks debuggable. [java-debug#645](https://github.com/microsoft/java-debug/pull/645).
+
+### Fixed
+- Authenticate loopback debug adapter sessions, harden DAP framing, and bind no-config JDWP listeners to loopback. [#1736](https://github.com/microsoft/vscode-java-debug/pull/1736), [java-debug#653](https://github.com/microsoft/java-debug/pull/653).
+- Replace `wmic.exe` with PowerShell `Get-CimInstance` when discovering Java processes on Windows so attach by process ID works on systems without WMIC. [#1722](https://github.com/microsoft/vscode-java-debug/pull/1722). Thanks to [Alexander Gottwald](https://github.com/ago1024) for contribution.
+- Honor source file encodings when resolving line breakpoints (such as UTF-16 encoded Java files). [java-debug#647](https://github.com/microsoft/java-debug/pull/647).
+- Fix event ordering during hot code replacement so suspended threads remain paused in the UI. [java-debug#648](https://github.com/microsoft/java-debug/pull/648). Thanks to [Harsh](https://github.com/Mr-KnightCLI) for contribution.
+- Accept `null` `arguments` in DAP requests instead of dropping the request. [java-debug#654](https://github.com/microsoft/java-debug/pull/654). Thanks to [TejasMehra](https://github.com/TejasMehra) for contribution.
+
 ## 0.60.0 - 2026-10-14
 ### Added
 - Add `java.debug.settings.enableNoConfigDebug` to disable terminal integration and the AI launch tool without affecting standard Java launch/attach debugging. [#1690](https://github.com/microsoft/vscode-java-debug/pull/1690).
